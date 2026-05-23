@@ -51,14 +51,23 @@ public class TakClient
     /// <returns></returns>
     public async Task ConnectAsync()
     {
-        var manifest = GetPackageManifest();
-        var (host, port) = GetConnectionParameters(manifest);
-        var certCollection = certCollectionProvider.GetCollection(manifest);
+        try
+        {
+            var manifest = GetPackageManifest();
+            var (host, port) = GetConnectionParameters(manifest);
+            var certCollection = certCollectionProvider.GetCollection(manifest);
 
-        client.Connect(host, port);
-        sslStream = new SslStream(client.GetStream(), false, new RemoteCertificateValidationCallback(CertificateValidationCallback));
+            client.Connect(host, port);
+            sslStream = new SslStream(client.GetStream(), false, new RemoteCertificateValidationCallback(CertificateValidationCallback));
 
-        await sslStream.AuthenticateAsClientAsync(host, certCollection, false);
+            await sslStream.AuthenticateAsClientAsync(host, certCollection, false);
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine(ex);
+            throw;
+        }
+
     }
 
     /// <summary>
@@ -150,7 +159,8 @@ public class TakClient
     private Preferences GetPackageManifest()
     {
         using var package = new ZipArchive(new FileStream(packagePath!, FileMode.Open));
-        var prefEntry = package.Entries.First(e => e.Name.Contains("preference.pref"));
+        //var prefEntry = package.Entries.First(e => e.Name.Contains("preference.pref"));
+        var prefEntry = package.Entries.First(e => e.Name.Contains("config.pref"));
         using var prefStream = prefEntry.Open();
         var xmlStream = new StreamReader(prefStream);
         XmlSerializer serializer = new(typeof(Preferences));

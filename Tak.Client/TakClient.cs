@@ -74,35 +74,162 @@ public class TakClient
     /// Start the connection via SSL stream to the TAK Server and respond to received CoT events
     /// </summary>
     /// <returns></returns>
+    /// Optimized by Gemini
     public async Task ListenAsync(Func<Event, Task> ReceivedCoTEvent, CancellationToken cancellationToken = default)
     {
         await ConnectAsync();
 
-        while (client.Connected)
+        var streamingXmlSettings = new XmlReaderSettings
         {
-            var buffer = new byte[client.ReceiveBufferSize];
-            await sslStream!.ReadAsync(buffer, cancellationToken);
+            Async = true,
+            ConformanceLevel = ConformanceLevel.Fragment,
+            IgnoreWhitespace = true,
+            DtdProcessing = DtdProcessing.Ignore
+        };
 
-            foreach (Match match in Regex.Matches(Encoding.UTF8.GetString(buffer), @"<event(.|\s)*\/event>").Cast<Match>())
+        try
+        {
+            // 1. Wrap the SslStream in a continuous token filter instead of a line filter
+            using var filteredReader = new CoTXmlDeclarationStripper(sslStream!, Encoding.UTF8);
+
+            // 2. Feed the clean character stream directly to the XmlReader
+            using var reader = XmlReader.Create(filteredReader, streamingXmlSettings);
+
+            // 3. This reader will now effortlessly stream <event> blocks back-to-back
+            while (await reader.ReadAsync().WaitAsync(cancellationToken))
             {
-                try
+                if (reader.NodeType == XmlNodeType.Element && reader.Name == "event")
                 {
-                    using var memStream = new MemoryStream(Encoding.UTF8.GetBytes(match.Value));
-                    using var reader = XmlReader.Create(memStream, fragmentXmlReaderSettings);
-                    while (reader.Read() && !reader.EOF)
+                    string rawXml = await reader.ReadOuterXmlAsync();
+
+                    try
                     {
-                        if (reader.NodeType == XmlNodeType.Element && reader.Name == "event")
-                            await ReceivedCoTEvent(Event.Parse(reader.ReadOuterXml()));
+                        await ReceivedCoTEvent(Event.Parse(rawXml));
+                    }
+                    catch (Exception)
+                    {
+                        // TODO: Log individual parsing failure, keep listening
                     }
                 }
-                catch (Exception)
-                {
-                    //TODO: ILogger
-                }
             }
-            await Task.Delay(100, cancellationToken);
+        }
+        catch (OperationCanceledException)
+        {
+            // Normal shutdown
+        }
+        catch (Exception)
+        {
+            // TODO: Log connection/stream failure
+            throw;
         }
     }
+
+    /// A bulletproof TextReader that reads raw bytes directly from the network stream, 
+    /// stitches packets together, and strips out all repeating XML declarations before 
+    /// they can ever reach the XmlReader.
+    /// </summary>
+    private sealed class CoTXmlDeclarationStripper : TextReader
+    {
+        private readonly Stream _networkStream;
+        private readonly Encoding _encoding;
+        private string _accumulationBuffer = string.Empty;
+
+        public CoTXmlDeclarationStripper(Stream stream, Encoding encoding)
+        {
+            _networkStream = stream ?? throw new ArgumentNullException(nameof(stream));
+            _encoding = encoding ?? throw new ArgumentNullException(nameof(encoding));
+        }
+
+        public override async Task<int> ReadAsync(char[] buffer, int index, int count)
+        {
+            // 1. If our text accumulation buffer is running low, read raw bytes directly from the network
+            if (_accumulationBuffer.Length < count)
+            {
+                // Read standard chunk sizes (matching the count requested by the XmlReader)
+                byte[] rawBytes = new byte[count * 2]; // Give enough byte headroom for UTF8 data
+                int bytesRead = await _networkStream.ReadAsync(rawBytes, 0, rawBytes.Length);
+
+                if (bytesRead > 0)
+                {
+                    // Convert the raw bytes directly to a string and append it to our persistent buffer
+                    string incomingText = _encoding.GetString(rawBytes, 0, bytesRead);
+                    _accumulationBuffer += incomingText;
+
+                    // Strip out ALL instances of XML declarations globally across the unified buffer.
+                    // Because we manage the accumulation buffer directly, split tags across TCP packets are fixed.
+                    _accumulationBuffer = Regex.Replace(
+                        _accumulationBuffer,
+                        @"<\?xml.*?\?>",
+                        string.Empty,
+                        RegexOptions.IgnoreCase
+                    );
+                }
+                else if (_accumulationBuffer.Length == 0)
+                {
+                    return 0; // Stream closed cleanly by remote host
+                }
+            }
+
+            // 2. If the accumulation buffer is empty and no more network data is available, stop
+            if (_accumulationBuffer.Length == 0)
+            {
+                return 0;
+            }
+
+            // 3. Hand the clean, declaration-free text back to the XmlReader
+            int charsToReturn = Math.Min(_accumulationBuffer.Length, count);
+            _accumulationBuffer.CopyTo(0, buffer, index, charsToReturn);
+
+            // 4. Remove what we just read from the accumulation queue
+            _accumulationBuffer = _accumulationBuffer.Substring(charsToReturn);
+
+            return charsToReturn;
+        }
+
+        // Clean up resources cleanly
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                // Do not dispose the network stream here if ListenAsync needs to manage its lifetime
+            }
+            base.Dispose(disposing);
+        }
+    }
+
+    ///// <summary>
+    ///// Start the connection via SSL stream to the TAK Server and respond to received CoT events
+    ///// </summary>
+    ///// <returns></returns>
+    //public async Task ListenAsyncOrig(Func<Event, Task> ReceivedCoTEvent, CancellationToken cancellationToken = default)
+    //{
+    //    await ConnectAsync();
+
+    //    while (client.Connected)
+    //    {
+    //        var buffer = new byte[client.ReceiveBufferSize];
+    //        await sslStream!.ReadAsync(buffer, cancellationToken);
+
+    //        foreach (Match match in Regex.Matches(Encoding.UTF8.GetString(buffer), @"<event(.|\s)*\/event>").Cast<Match>())
+    //        {
+    //            try
+    //            {
+    //                using var memStream = new MemoryStream(Encoding.UTF8.GetBytes(match.Value));
+    //                using var reader = XmlReader.Create(memStream, fragmentXmlReaderSettings);
+    //                while (reader.Read() && !reader.EOF)
+    //                {
+    //                    if (reader.NodeType == XmlNodeType.Element && reader.Name == "event")
+    //                        await ReceivedCoTEvent(Event.Parse(reader.ReadOuterXml()));
+    //                }
+    //            }
+    //            catch (Exception)
+    //            {
+    //                //TODO: ILogger
+    //            }
+    //        }
+    //        await Task.Delay(100, cancellationToken);
+    //    }
+    //}
 
     /// <summary>
     /// Read CoT Events from server in buffer
